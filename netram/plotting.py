@@ -31,7 +31,7 @@ def plot_sign_k(
     except ImportError as e:
         raise ImportError(
             "matplotlib is required for plotting. "
-            "Install with: pip install netram[viz]"
+            "Install with: pip install netram[plotting]"
         ) from e
 
     ks = sorted(res.sign_k.keys())

@@ -12,37 +12,78 @@ def _safe_log2(x: float) -> float:
     return math.log2(x) if x > 0.0 else float("-inf")
 
 
-def js_divergence(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> float:
-    """
-    Jensen-Shannon divergence in bits (log base 2), symmetric and bounded [0, 1].
-    
-    p, q must be nonnegative and sum to 1 (we renormalize defensively).
+def _kl_divergence(p: np.ndarray, q: np.ndarray, eps: float = 1e-12) -> np.ndarray | float:
+    """Compute KL(P || Q) in bits, with broadcasting.
+
+    Notes:
+        - Treats entries where p == 0 as contributing 0 (by continuity).
+        - Avoids adding eps inside the log term to prevent a positive bias when p == q.
     """
     p = np.asarray(p, dtype=float)
     q = np.asarray(q, dtype=float)
+
+    # Non-negativity
     p = np.clip(p, 0.0, None)
     q = np.clip(q, 0.0, None)
-    ps = p.sum()
-    qs = q.sum()
-    if ps <= 0 or qs <= 0:
-        return 0.0
-    p = p / ps
-    q = q / qs
+
+    # Normalize p (row-wise when 2D)
+    if p.ndim == 1:
+        ps = p.sum()
+        if ps <= 0:
+            return 0.0
+        p = p / ps
+    else:
+        ps = p.sum(axis=1, keepdims=True)
+        ps = np.where(ps > 0, ps, 1.0)
+        p = p / ps
+
+    # Guard against zeros in q to keep p/q safe
+    q = np.clip(q, eps, None)
+
+    # Compute p * log2(p/q) safely; define 0 * log(0/q) = 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(p > 0, p / q, 1.0)  # log2(1)=0 where p==0
+        term = np.where(p > 0, p * np.log2(ratio), 0.0)
+
+    if p.ndim == 1:
+        return float(term.sum())
+    return term.sum(axis=1)
+
+
+def js_divergence(p: np.ndarray, q: np.ndarray) -> np.ndarray | float:
+    """
+    Jensen-Shannon divergence in bits (log base 2).
+    
+    Supports broadcasting:
+    - If p is 2D (N x M) and q is 1D (M,), pairwise JS(p_i || q) is returned (shape N,).
+    - If both 1D, returns float.
+    """
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    
+    # If p is 2D and q is 1D, broadcast q
+    if p.ndim == 2 and q.ndim == 1:
+        q = q[None, :]
+
+    # Normalize q once if it's 1D, or row-wise if 2D
+    if q.ndim == 1:
+        q = q / q.sum()
+    else:
+        qs = q.sum(axis=1, keepdims=True)
+        qs[qs <= 0] = 1.0
+        q = q / qs
+
+    # Normalize p
+    if p.ndim == 1:
+        if p.sum() > 0:
+            p = p / p.sum()
+    else:
+        ps = p.sum(axis=1, keepdims=True)
+        ps[ps <= 0] = 1.0
+        p = p / ps
+        
     m = 0.5 * (p + q)
-
-    def kl(a: np.ndarray, b: np.ndarray) -> float:
-        a = np.clip(a, 0.0, None)
-        b = np.clip(b, eps, None)
-        s = a.sum()
-        if s <= 0:
-            return 0.0
-        a = a / s
-        mask = a > 0
-        if not mask.any():
-            return 0.0
-        return float(np.sum(a[mask] * np.log2(a[mask] / b[mask])))
-
-    return 0.5 * kl(p, m) + 0.5 * kl(q, m)
+    return 0.5 * _kl_divergence(p, m) + 0.5 * _kl_divergence(q, m)
 
 
 def ranks_with_ties(x: List[float]) -> List[float]:

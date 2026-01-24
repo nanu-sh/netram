@@ -11,8 +11,8 @@ Usage:
 """
 from __future__ import annotations
 
-from .core import AssortativityResult, profile
+from .core import AssortativityResult, SignificanceResult, profile, test_significance
 from .plotting import plot_sign_k
 
 __version__ = "0.1.0"
-__all__ = ["AssortativityResult", "profile", "plot_sign_k"]
+__all__ = ["AssortativityResult", "SignificanceResult", "profile", "test_significance", "plot_sign_k"]

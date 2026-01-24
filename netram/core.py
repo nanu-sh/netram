@@ -24,19 +24,14 @@ class AssortativityResult:
     meta: Optional[Dict[str, object]] = None
 
 
-def _edge_iter(G: nx.Graph, weight: Optional[str]):
-    """Iterate over edges with optional weight extraction."""
-    if weight is None:
-        for u, v in G.edges():
-            yield u, v, 1.0
-    else:
-        for u, v, data in G.edges(data=True):
-            w = data.get(weight, 1.0)
-            try:
-                w = float(w)
-            except Exception:
-                w = 1.0
-            yield u, v, w
+@dataclass(frozen=True)
+class SignificanceResult:
+    """Results from significance testing."""
+    observed_ram: float
+    null_mean: float
+    z_score: float
+    p_value: float
+    n_trials: int
 
 
 def _degree_bins(G: nx.Graph) -> Dict[object, int]:
@@ -44,135 +39,165 @@ def _degree_bins(G: nx.Graph) -> Dict[object, int]:
     return dict(G.degree())
 
 
-def _conditional_neighbor_degree_distributions(
+def _construct_mixing_distribution(
     G: nx.Graph, weight: Optional[str] = None
-) -> Tuple[np.ndarray, Dict[int, int], Dict[int, np.ndarray], np.ndarray, Dict[int, float]]:
+) -> Tuple[np.ndarray, np.ndarray, Dict[int, int]]:
     """
-    Compute conditional neighbor-degree distributions.
+    Construct the joint mixing matrix (k -> k') using vectorization where possible.
     
     Returns:
-        ks: array of unique degrees
-        k_to_idx: degree -> index mapping
-        Pkprime_given_k: degree k -> distribution over k' indices
-        q_kprime: baseline neighbor-degree distribution
-        P_end: endpoint/stub distribution over k
+        M: |k| x |k| mixing matrix where M_ij is weight of edges between k_i and k_j
+        ks: unique degrees array
+        k_to_idx: mapping from degree to index
     """
     deg = _degree_bins(G)
-    ks = sorted(set(deg.values()))
+    ks = np.array(sorted(set(deg.values())), dtype=int)
     k_to_idx = {k: i for i, k in enumerate(ks)}
     m = len(ks)
 
-    # Count weighted ordered endpoint pairs (k -> k')
-    counts = {k: np.zeros(m, dtype=float) for k in ks}
-    end_counts = {k: 0.0 for k in ks}
-    total_end = 0.0
+    M = np.zeros((m, m), dtype=float)
 
-    for u, v, w in _edge_iter(G, weight):
-        ku = deg[u]
-        kv = deg[v]
-        iu = k_to_idx[ku]
-        iv = k_to_idx[kv]
-
-        # ordered pairs: u->v and v->u
-        counts[ku][iv] += w
-        counts[kv][iu] += w
-
-        end_counts[ku] += w
-        end_counts[kv] += w
-        total_end += 2.0 * w
-
-    # Conditional distributions P(k'|k)
-    Pkprime_given_k: Dict[int, np.ndarray] = {}
-    for k in ks:
-        row = counts[k]
-        s = row.sum()
-        if s <= 0:
-            Pkprime_given_k[k] = np.zeros(m, dtype=float)
-        else:
-            Pkprime_given_k[k] = row / s
-
-    # Baseline neighbor-degree distribution q(k')
-    q = np.zeros(m, dtype=float)
-    for k in ks:
-        q[k_to_idx[k]] = end_counts[k]
-    if q.sum() > 0:
-        q = q / q.sum()
-
-    # Endpoint distribution over k
-    P_end = {k: (end_counts[k] / total_end if total_end > 0 else 0.0) for k in ks}
-
-    return np.array(ks, dtype=int), k_to_idx, Pkprime_given_k, q, P_end
+    # Extract edge data
+    # G.edges(data=True) is efficient for sparse iteration
+    # For very large graphs, this loop is still the bottleneck but improved over previous logic
+    if weight is None:
+        for u, v in G.edges():
+            ki, kj = k_to_idx[deg[u]], k_to_idx[deg[v]]
+            M[ki, kj] += 1
+            M[kj, ki] += 1
+    else:
+        for u, v, w in G.edges.data(weight, default=1.0):
+            try:
+                w_val = float(w)
+            except (ValueError, TypeError):
+                w_val = 1.0
+            ki, kj = k_to_idx[deg[u]], k_to_idx[deg[v]]
+            M[ki, kj] += w_val
+            M[kj, ki] += w_val
+            
+    return M, ks, k_to_idx
 
 
 def _sign_k(
     ks: np.ndarray,
-    k_to_idx: Dict[int, int],
-    Pkprime_given_k: Dict[int, np.ndarray],
+    Pkprime_given_k: np.ndarray,
     q: np.ndarray,
 ) -> Dict[int, float]:
     """
-    Compute Sign(k) diagnostic in [-1, 1].
-    
-    Measures whether degree-k nodes connect to higher-degree neighbors (>k)
-    vs lower (<k) relative to baseline q(k').
+    Vectorized Sign(k) diagnostic.
     """
-    sign: Dict[int, float] = {}
-    for k in ks.tolist():
-        p = Pkprime_given_k[k]
-        diff = p - q
-        # sign(k' - k) weighting
-        s = 0.0
-        denom = 0.0
-        for kprime in ks.tolist():
-            i = k_to_idx[kprime]
-            w = 1.0 if kprime > k else (-1.0 if kprime < k else 0.0)
-            s += w * diff[i]
-            denom += abs(diff[i])
-        if denom > 0:
-            sign[k] = float(np.clip(s / denom, -1.0, 1.0))
-        else:
-            sign[k] = 0.0
-    return sign
+    # Create pairwise comparison matrix S where S_ij = sgn(kj - ki)
+    # Using broadcasting: cols (kj) - rows (ki)
+    # 1 if kj > ki, -1 if kj < ki, 0 if kj = ki
+    # ks is (m,), broadcast to (m, m)
+    
+    # diff[i, :] is P(k'|ki) - q(k')
+    diff = Pkprime_given_k - q[None, :]
+    
+    # We want for each i: sum_j sgn(kj - ki) * diff[i, j] / sum_j |diff[i, j]|
+    
+    # Weights matrix W_ij = sgn(kj - ki)
+    kj_grid, ki_grid = np.meshgrid(ks, ks)
+    W = np.sign(kj_grid - ki_grid)
+    
+    # Numerator: sum over j of W_ij * diff_ij
+    num = np.sum(W * diff, axis=1)
+    
+    # Denominator: sum over j of |diff_ij|
+    denom = np.sum(np.abs(diff), axis=1)
+    
+    # Handle zero denominator
+    with np.errstate(divide='ignore', invalid='ignore'):
+        result = np.where(denom > 0, num / denom, 0.0)
+        
+    result = np.clip(result, -1.0, 1.0)
+    
+    return {k: float(v) for k, v in zip(ks, result)}
 
 
 def ram_assortativity(G: nx.Graph, weight: Optional[str] = None) -> Tuple[float, Dict[int, float]]:
     """
-    Compute RAM = E_{endpoint degree k}[ JS( P(k'|k) || q(k') ) ].
-    
-    Args:
-        G: NetworkX graph
-        weight: Optional edge weight attribute
-        
-    Returns:
-        Tuple of (RAM value, Sign(k) dictionary)
+    Compute RAM using vectorized operations.
     """
     if G.number_of_edges() == 0:
         return 0.0, {}
         
-    ks, k_to_idx, Pkprime_given_k, q, P_end = _conditional_neighbor_degree_distributions(G, weight=weight)
+    M, ks, k_to_idx = _construct_mixing_distribution(G, weight=weight)
+    
+    # Total stub weight / 2 (since M counts both directions)
+    # Actually M sums to 2 * total_edge_weight
+    total_weight = M.sum()
+    if total_weight <= 0:
+        return 0.0, {}
 
-    ram = 0.0
-    for k in ks.tolist():
-        pk = P_end.get(k, 0.0)
-        if pk <= 0:
-            continue
-        p = Pkprime_given_k[k]
-        ram += pk * js_divergence(p, q)
-
-    sign_k = _sign_k(ks, k_to_idx, Pkprime_given_k, q)
-    return float(ram), sign_k
+    # P_end(k) is stub distribution (marginal of M)
+    # sum along rows gives total weight incident to degree class k
+    stub_weights = M.sum(axis=1)
+    P_end = stub_weights / total_weight
+    
+    # Baseline q(k') is exactly P_end(k') for undirected graphs
+    q = P_end
+    
+    # Conditional distributions P(k'|k) = M_ij / sum_j M_ij
+    # Add epsilon to avoid div by zero for empty degree classes (unlikely in connected comps)
+    row_sums = stub_weights[:, None]
+    # Handle rows with 0 sum (though they shouldn't exist for valid nodes)
+    row_sums[row_sums == 0] = 1.0
+    Pkprime_given_k = M / row_sums
+    
+    # Calculate JS divergences for all rows against q
+    # js_divergence supports broadcasting: (N, M) vs (M,) -> (N,)
+    js_vals = js_divergence(Pkprime_given_k, q)
+    
+    # RAM is expectation of JS over P_end
+    ram = float(np.sum(P_end * js_vals))
+    
+    sign_k = _sign_k(ks, Pkprime_given_k, q)
+    
+    return ram, sign_k
 
 
 def edge_degree_lists(G: nx.Graph, weight: Optional[str] = None) -> Tuple[List[float], List[float], List[float]]:
-    """Extract edge endpoint degrees as lists."""
+    """Extract edge endpoint degrees as lists.
+
+    For undirected graphs, we include both directions (u->v and v->u) so that
+    correlations reflect the full set of edge endpoints, consistent with how
+    RAM counts ordered endpoint pairs.
+    """
     deg = _degree_bins(G)
     xs: List[float] = []
     ys: List[float] = []
     ws: List[float] = []
-    for u, v, w in _edge_iter(G, weight):
-        xs.append(float(deg[u]))
-        ys.append(float(deg[v]))
-        ws.append(float(w))
+    
+    if weight is None:
+        for u, v in G.edges():
+            du, dv = float(deg[u]), float(deg[v])
+            # u -> v
+            xs.append(du)
+            ys.append(dv)
+            ws.append(1.0)
+            # v -> u (symmetric)
+            xs.append(dv)
+            ys.append(du)
+            ws.append(1.0)
+            
+    else:
+        for u, v, w in G.edges.data(weight, default=1.0):
+            try:
+                w_val = float(w)
+            except (ValueError, TypeError):
+                w_val = 1.0
+            
+            du, dv = float(deg[u]), float(deg[v])
+            # u -> v
+            xs.append(du)
+            ys.append(dv)
+            ws.append(w_val)
+            # v -> u (symmetric)
+            xs.append(dv)
+            ys.append(du)
+            ws.append(w_val)
+            
     return xs, ys, ws
 
 
@@ -186,17 +211,6 @@ def profile(
 ) -> AssortativityResult:
     """
     Compute RAM profile with optional significance testing.
-    
-    Args:
-        G: NetworkX graph (directed graphs converted to undirected)
-        weight: Edge weight attribute name
-        n_null: Number of null model samples (0 to skip)
-        null_model: "double_edge_swap" or "configuration"
-        seed: Random seed for reproducibility
-        nswap: Number of edge swaps per null
-        
-    Returns:
-        AssortativityResult with RAM, Pearson, Spearman, Sign(k), and optional p-value
     """
     if G.is_directed():
         Gu = G.to_undirected(as_view=False)
@@ -251,4 +265,52 @@ def profile(
         z_score=z_score,
         null_rams=null_rams,
         meta=meta,
+    )
+
+
+def test_significance(
+    G: nx.Graph,
+    trials: int = 50,
+    seed: Optional[int] = None,
+    nswap: Optional[int] = None,
+) -> SignificanceResult:
+    """
+    Test RAM significance against degree-preserving null model.
+    """
+    if G.is_directed():
+        Gu = G.to_undirected(as_view=False)
+    else:
+        Gu = G
+        
+    observed_ram, _ = ram_assortativity(Gu)
+    
+    null_rams = []
+    base_seed = seed
+    for i in range(trials):
+        s = None if base_seed is None else (base_seed + i + 1)
+        H = null_graph(Gu, seed=s, nswap=nswap)
+        r, _ = ram_assortativity(H)
+        null_rams.append(r)
+        
+    if not null_rams:
+         return SignificanceResult(observed_ram, float('nan'), float('nan'), float('nan'), trials)
+
+    mu = float(np.mean(null_rams))
+    sd = float(np.std(null_rams, ddof=1)) if len(null_rams) > 1 else 0.0
+    
+    z_score = 0.0
+    if sd > 0:
+        z_score = (observed_ram - mu) / sd
+    
+    # p-value
+    obs = abs(observed_ram - mu)
+    extreme = sum(1 for r in null_rams if abs(r - mu) >= obs)
+    p_value = (extreme + 1) / (len(null_rams) + 1)
+    
+    return SignificanceResult(
+        observed_ram=observed_ram,
+        null_mean=mu,
+        z_score=z_score,
+        p_value=p_value,
+        n_trials=trials
     )
